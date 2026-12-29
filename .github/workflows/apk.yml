@@ -1,0 +1,176 @@
+name: Build APK
+on:
+  workflow_dispatch:
+    inputs:
+      url: { description: "Web app or GitHub repo link", required: true }
+      name: { description: "App name", required: true, default: "My App" }
+  issues:
+    types: [opened]
+permissions:
+  contents: write
+  issues: write
+jobs:
+  build:
+    # Only you can build. Delete the author_association check to let anyone use it.
+    if: github.event_name == 'workflow_dispatch' || (startsWith(github.event.issue.title, 'APK:') && github.event.issue.author_association == 'OWNER')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - name: Create Android project
+        env:
+          IN_URL: ${{ inputs.url }}
+          IN_NAME: ${{ inputs.name }}
+          BODY: ${{ github.event.issue.body }}
+        run: |
+          python3 -I - <<'PY'
+          import os, re, hashlib, json, urllib.request
+          from urllib.parse import urljoin
+          url, name = os.environ.get("IN_URL", ""), os.environ.get("IN_NAME", "")
+          for line in os.environ.get("BODY", "").splitlines():
+              k, _, v = line.partition(":")
+              if k.strip() == "url": url = v.strip()
+              if k.strip() == "name": name = v.strip()
+          url = url.strip()
+          m = re.fullmatch(r"https://github\.com/([\w-]+)/([\w.-]+?)(?:\.git)?/?", url)
+          if m:
+              user, repo = m[1].lower(), m[2]
+              url = f"https://{user}.github.io/" + ("" if repo.lower() == f"{user}.github.io" else repo + "/")
+          if not re.fullmatch(r"https://[A-Za-z0-9.-]+(?:[/?#][A-Za-z0-9._~/?#=&%+-]*)?", url) or "\\u" in url:
+              raise SystemExit("Please give a valid https:// link")
+          name = re.sub(r"[^\w ]", "", name).strip()[:30] or "My App"
+          pkg = "app.web.a" + hashlib.sha256(url.encode()).hexdigest()[:10]
+
+          def get(u):
+              req = urllib.request.Request(u, headers={"User-Agent": "apk-builder"})
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  return r.read(5_000_000), r.geturl()
+
+          icon = None
+          try:
+              html, base = get(url)
+              for tag in re.findall(r"<link\b[^>]*>", html.decode("utf-8", "ignore"), re.I):
+                  a = dict(re.findall(r'(\w+)\s*=\s*["\']([^"\']*)', tag))
+                  rel, href = a.get("rel", "").lower(), a.get("href")
+                  if not href: continue
+                  found = []
+                  if rel == "manifest":
+                      raw, murl = get(urljoin(base, href))
+                      icons = json.loads(raw).get("icons", [])
+                      icons.sort(key=lambda i: int(i.get("sizes", "0x0").split("x")[0] or 0), reverse=True)
+                      found = [urljoin(murl, i["src"]) for i in icons]
+                  elif "icon" in rel:
+                      found = [urljoin(base, href)]
+                  for u in found:
+                      if not u.startswith("https://"): continue
+                      data = get(u)[0]
+                      if data.startswith(b"\x89PNG"):
+                          icon = data
+                          break
+                  if icon: break
+          except Exception as e:
+              print("Icon not found:", e)
+
+          def write(path, text):
+              os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+              open(path, "w", encoding="utf-8").write(text)
+
+          write("settings.gradle", '''pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ":app"
+          ''')
+          write("build.gradle", 'plugins { id "com.android.application" version "8.7.3" apply false }\n')
+          write("app/build.gradle", f'''plugins {{ id "com.android.application" }}
+          android {{
+              namespace "{pkg}"
+              compileSdk 35
+              defaultConfig {{
+                  applicationId "{pkg}"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode {int(os.environ["GITHUB_RUN_NUMBER"])}
+                  versionName "1.0"
+              }}
+          }}
+          ''')
+          ic = "@android:drawable/sym_def_app_icon"
+          if icon:
+              os.makedirs("app/src/main/res/drawable", exist_ok=True)
+              open("app/src/main/res/drawable/icon.png", "wb").write(icon)
+              ic = "@drawable/icon"
+          write("app/src/main/AndroidManifest.xml", f'''<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="{name}" android:icon="{ic}" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          ''')
+          java = '''package PKG;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.webkit.*;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+              private ValueCallback<Uri[]> files;
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  web = new WebView(this);
+                  setContentView(web);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.getSettings().setDomStorageEnabled(true);
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          Uri u = r.getUrl();
+                          if ("https".equals(u.getScheme()) && Uri.parse("URL").getHost().equals(u.getHost())) return false;
+                          try { startActivity(new Intent(Intent.ACTION_VIEW, u)); } catch (Exception ignored) {}
+                          return true;
+                      }
+                  });
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                          if (files != null) files.onReceiveValue(null);
+                          files = cb;
+                          try { startActivityForResult(p.createIntent(), 1); }
+                          catch (Exception e) { files = null; return false; }
+                          return true;
+                      }
+                  });
+                  if (state == null || web.restoreState(state) == null) web.loadUrl("URL");
+              }
+              @Override protected void onActivityResult(int req, int res, Intent data) {
+                  if (req == 1 && files != null) {
+                      files.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, data));
+                      files = null;
+                  }
+              }
+              @Override protected void onSaveInstanceState(Bundle out) { super.onSaveInstanceState(out); web.saveState(out); }
+              @Override public void onBackPressed() { if (web.canGoBack()) web.goBack(); else super.onBackPressed(); }
+          }
+          '''
+          write(f"app/src/main/java/{pkg.replace('.', '/')}/MainActivity.java", java.replace("PKG", pkg).replace("URL", url))
+          PY
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - name: Publish download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk app.apk
+          TAG="apk-$GITHUB_RUN_NUMBER"
+          gh release create "$TAG" app.apk --title "APK build $GITHUB_RUN_NUMBER" --notes "Download app.apk below"
+          LINK="https://github.com/$GH_REPO/releases/download/$TAG/app.apk"
+          echo "Download: $LINK" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$ISSUE" ]; then gh issue comment "$ISSUE" --body "✅ Your APK is ready: $LINK"; fi
